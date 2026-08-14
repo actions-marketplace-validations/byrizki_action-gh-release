@@ -1,7 +1,6 @@
 import { GitHub } from "@actions/github/lib/utils";
 import { Config, isTag, releaseBody, alignAssetName } from "./util";
-import { statSync } from "fs";
-import { open } from "fs/promises";
+import { readFileSync, statSync } from "fs";
 import { getType } from "mime";
 import { basename } from "path";
 
@@ -52,7 +51,7 @@ export interface Releaser {
     repo: string;
     release_id: number;
     tag_name: string;
-    target_commitish: string;
+    target_commitish: string | undefined;
     name: string;
     body: string | undefined;
     draft: boolean | undefined;
@@ -102,7 +101,11 @@ export class GitHubReleaser implements Releaser {
       params.make_latest = undefined;
     }
 
-    return this.github.rest.repos.createRelease(params);
+    const cleanParams = Object.fromEntries(
+      Object.entries(params).filter(([_, v]) => v !== undefined),
+    ) as any;
+
+    return this.github.rest.repos.createRelease(cleanParams);
   }
 
   updateRelease(params: {
@@ -110,7 +113,7 @@ export class GitHubReleaser implements Releaser {
     repo: string;
     release_id: number;
     tag_name: string;
-    target_commitish: string;
+    target_commitish: string | undefined;
     name: string;
     body: string | undefined;
     draft: boolean | undefined;
@@ -126,7 +129,11 @@ export class GitHubReleaser implements Releaser {
       params.make_latest = undefined;
     }
 
-    return this.github.rest.repos.updateRelease(params);
+    const cleanParams = Object.fromEntries(
+      Object.entries(params).filter(([_, v]) => v !== undefined),
+    ) as any;
+
+    return this.github.rest.repos.updateRelease(cleanParams);
   }
 
   allReleases(params: {
@@ -178,31 +185,32 @@ export const upload = async (
   console.log(`⬆️ Uploading ${name}...`);
   const endpoint = new URL(url);
   endpoint.searchParams.append("name", name);
-  const fh = await open(path);
-  try {
-    const resp = await github.request({
-      method: "POST",
-      url: endpoint.toString(),
-      headers: {
-        "content-length": `${size}`,
-        "content-type": mime,
-        authorization: `token ${config.github_token}`,
-      },
-      data: fh.readableWebStream({ type: "bytes" }),
-    });
-    const json = resp.data;
-    if (resp.status !== 201) {
-      throw new Error(
-        `Failed to upload release asset ${name}. received status code ${
-          resp.status
-        }\n${json.message}\n${JSON.stringify(json.errors)}`,
-      );
-    }
-    console.log(`✅ Uploaded ${name}`);
-    return json;
-  } finally {
-    await fh.close();
+  // Octokit's Undici transport may terminate FileHandle Web streams early while
+  // preserving this explicit content-length header. Upload bytes instead: the
+  // body length is then deterministic and matches the declared file size.
+  const data = readFileSync(path);
+  if (data.byteLength !== size) {
+    throw new Error(`Failed to read complete release asset ${name}`);
   }
+  const resp = await github.request({
+    method: "POST",
+    url: endpoint.toString(),
+    headers: {
+      "content-type": mime,
+      authorization: `token ${config.github_token}`,
+    },
+    data,
+  });
+  const json = resp.data;
+  if (resp.status !== 201) {
+    throw new Error(
+      `Failed to upload release asset ${name}. received status code ${
+        resp.status
+      }\n${json.message}\n${JSON.stringify(json.errors)}`,
+    );
+  }
+  console.log(`✅ Uploaded ${name}`);
+  return json;
 };
 
 export const release = async (
@@ -256,7 +264,7 @@ export const release = async (
     );
 
     const release_id = existingRelease.id;
-    let target_commitish: string;
+    let target_commitish: string | undefined;
     if (
       config.input_target_commitish &&
       config.input_target_commitish !== existingRelease.target_commitish
@@ -266,7 +274,7 @@ export const release = async (
       );
       target_commitish = config.input_target_commitish;
     } else {
-      target_commitish = existingRelease.target_commitish;
+      target_commitish = undefined;
     }
 
     const tag_name = tag;
@@ -313,7 +321,7 @@ export const release = async (
   } catch (error) {
     if (error.status !== 404) {
       console.log(
-        `⚠️ Unexpected error fetching GitHub release for tag ${config.github_ref}: ${error}`,
+        `⚠️ Unexpected error fetching GitHub release for tag ${tag || config.github_ref}: ${error}`,
       );
       throw error;
     }
